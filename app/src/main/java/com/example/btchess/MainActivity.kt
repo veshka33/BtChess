@@ -84,14 +84,20 @@ class MainActivity : Activity() {
     private lateinit var botName: TextView
     private lateinit var botClock: TextView
     private lateinit var movesText: TextView
-    private lateinit var movesScroll: HorizontalScrollView
+    private lateinit var movesScroll: ScrollView
     private lateinit var statusText: TextView
-    private lateinit var btn1: Button
-    private lateinit var btn2: Button
-    private lateinit var btn3: Button
-    private lateinit var btnX: Button
-    private lateinit var btnFlip: Button
-    private lateinit var btnMenu: Button
+    private lateinit var btn1: ActionBtn
+    private lateinit var btn2: ActionBtn
+    private lateinit var btn3: ActionBtn
+    private lateinit var btnX: ActionBtn
+    private lateinit var btnFlip: ActionBtn
+    private lateinit var btnMenu: ActionBtn
+
+    private class ActionBtn(
+        val view: LinearLayout,
+        val icon: TextView,
+        val label: TextView
+    )
 
     private val timeNames = arrayOf("Без часов", "1 мин", "3 мин", "3 + 2", "5 мин", "10 мин", "10 + 5", "15 + 10", "30 мин")
     private val timeBase = intArrayOf(0, 60, 180, 180, 300, 600, 600, 900, 1800)
@@ -502,16 +508,44 @@ class MainActivity : Activity() {
         return row
     }
 
-    private fun buttonRow(vararg buttons: Button): LinearLayout {
-        val row = LinearLayout(this)
-        row.orientation = LinearLayout.HORIZONTAL
-        for (b in buttons) {
-            b.textSize = 12f
-            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            lp.setMargins(dp(4), dp(2), dp(4), dp(2))
-            row.addView(b, lp)
-        }
-        return row
+    private fun makeAction(icon: String, label: String, onClick: () -> Unit): ActionBtn {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.gravity = Gravity.CENTER
+        box.setPadding(dp(2), dp(8), dp(2), dp(8))
+        box.background = ripple(rounded(0x00000000, 12))
+        box.isClickable = true
+        box.setOnClickListener { onClick() }
+
+        val iconView = TextView(this)
+        iconView.text = icon
+        iconView.textSize = 22f
+        iconView.setTextColor(0xFFFFFFFF.toInt())
+        iconView.gravity = Gravity.CENTER
+
+        val labelView = TextView(this)
+        labelView.text = label
+        labelView.textSize = 11f
+        labelView.setTextColor(0xFFB0B0B0.toInt())
+        labelView.gravity = Gravity.CENTER
+        labelView.maxLines = 1
+
+        box.addView(iconView)
+        box.addView(labelView)
+        return ActionBtn(box, iconView, labelView)
+    }
+
+    private fun setAction(a: ActionBtn, icon: String, label: String) {
+        a.icon.text = icon
+        a.label.text = label
+    }
+
+    private fun styledClock(): TextView {
+        val t = tv(20f, 0xFFFFFFFF.toInt())
+        t.setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+        t.setPadding(dp(12), dp(4), dp(12), dp(4))
+        t.background = rounded(0xFF2C2C2C.toInt(), 8)
+        return t
     }
 
     private fun buildGameUi() {
@@ -521,34 +555,47 @@ class MainActivity : Activity() {
         boardView.onCandidates = { list -> onCandidates(list) }
 
         topName = tv(16f, white)
-        topClock = tv(22f, white)
+        topName.setTypeface(null, Typeface.BOLD)
         botName = tv(16f, white)
-        botClock = tv(22f, white)
-
-        movesText = tv(14f, 0xFFCCCCCC.toInt())
-        movesText.setPadding(dp(12), dp(6), dp(12), dp(6))
-        movesScroll = HorizontalScrollView(this)
-        movesScroll.addView(movesText)
+        botName.setTypeface(null, Typeface.BOLD)
+        topClock = styledClock()
+        botClock = styledClock()
 
         statusText = tv(18f, white)
+        statusText.setTypeface(null, Typeface.BOLD)
         statusText.gravity = Gravity.CENTER
-        statusText.setPadding(dp(8), dp(8), dp(8), dp(8))
+        statusText.setPadding(dp(8), dp(10), dp(8), dp(10))
 
-        btn1 = makeButton("Сдаться") {
+        movesText = tv(15f, 0xFFD0D0D0.toInt())
+        movesText.setPadding(dp(14), dp(10), dp(14), dp(10))
+        movesText.setLineSpacing(0f, 1.2f)
+        movesScroll = ScrollView(this)
+        movesScroll.background = rounded(0xFF262626.toInt(), 14)
+        movesScroll.addView(movesText)
+
+        btn1 = makeAction("\u2691", "Сдаться") {
             if (over) requestRematch() else confirmResign()
         }
-        btn2 = makeButton("Ничья") {
+        btn2 = makeAction("\u00BD", "Ничья") {
             if (over) sharePgn() else offerDraw()
         }
-        btn3 = makeButton("Отмена хода") { requestTakeback() }
-        btnX = makeButton("Чат") {
+        btn3 = makeAction("\u21B6", "Отмена") { requestTakeback() }
+        btnX = makeAction("\u2726", "Подсказка") {
             if (mode == Mode.COMPUTER) showHint() else openChat()
         }
-        btnFlip = makeButton("Перевернуть") {
+        btnFlip = makeAction("\u21C5", "Повернуть") {
             bottomWhite = !bottomWhite
             refresh()
         }
-        btnMenu = makeButton("Меню") { showMenu() }
+        btnMenu = makeAction("\u2630", "Меню") { showMenu() }
+
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.setBackgroundColor(0xFF151515.toInt())
+        bar.setPadding(dp(6), dp(4), dp(6), dp(4))
+        for (a in arrayOf(btn1, btn2, btn3, btnX, btnFlip, btnMenu)) {
+            bar.addView(a.view, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
 
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
@@ -556,15 +603,14 @@ class MainActivity : Activity() {
         root.addView(infoRow(topName, topClock))
         root.addView(boardView)
         root.addView(infoRow(botName, botClock))
-        root.addView(movesScroll)
         root.addView(statusText)
-        root.addView(buttonRow(btn1, btn2, btn3))
-        root.addView(buttonRow(btnX, btnFlip, btnMenu))
 
-        val scroll = ScrollView(this)
-        scroll.setBackgroundColor(0xFF1E1E1E.toInt())
-        scroll.addView(root)
-        setContentView(scroll)
+        val movesParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        movesParams.setMargins(dp(12), 0, dp(12), dp(10))
+        root.addView(movesScroll, movesParams)
+
+        root.addView(bar)
+        setContentView(root)
     }
 
     private fun setClocks(baseSec: Int, incSec: Int) {
@@ -688,6 +734,8 @@ class MainActivity : Activity() {
         val turn = game.pos.whiteToMove
         val active = 0xFFFFFFFF.toInt()
         val passive = 0xFF888888.toInt()
+        topClock.visibility = if (timed) View.VISIBLE else View.GONE
+        botClock.visibility = if (timed) View.VISIBLE else View.GONE
         topClock.text = clockText(!bottomWhite)
         botClock.text = clockText(bottomWhite)
         topClock.setTextColor(if (!over && turn == !bottomWhite) active else passive)
@@ -743,24 +791,26 @@ class MainActivity : Activity() {
             sb.append(game.sans[i]).append(' ')
         }
         movesText.text = if (sb.isEmpty()) "Ходов пока нет" else sb.toString()
-        movesScroll.post { movesScroll.fullScroll(View.FOCUS_RIGHT) }
+        movesScroll.post { movesScroll.fullScroll(View.FOCUS_DOWN) }
 
         statusText.text = statusLine()
+        statusText.setTextColor(if (over) 0xFFF6C85F.toInt() else 0xFFFFFFFF.toInt())
 
-        btn1.text = if (over) "Реванш" else "Сдаться"
-        btn2.text = if (over) "PGN" else "Ничья"
-        btn3.isEnabled = !over && game.moves.isNotEmpty()
-        btn3.alpha = if (btn3.isEnabled) 1f else 0.4f
+        setAction(btn1, if (over) "\u21BB" else "\u2691", if (over) "Реванш" else "Сдаться")
+        setAction(btn2, if (over) "\u2197" else "\u00BD", if (over) "PGN" else "Ничья")
+        val canUndo = !over && game.moves.isNotEmpty()
+        btn3.view.isEnabled = canUndo
+        btn3.view.alpha = if (canUndo) 1f else 0.35f
         when (mode) {
             Mode.HOST, Mode.JOIN -> {
-                btnX.visibility = View.VISIBLE
-                btnX.text = "Чат"
+                btnX.view.visibility = View.VISIBLE
+                setAction(btnX, "\u2709\uFE0E", "Чат")
             }
             Mode.COMPUTER -> {
-                btnX.visibility = View.VISIBLE
-                btnX.text = "Подсказка"
+                btnX.view.visibility = View.VISIBLE
+                setAction(btnX, "\u2726", "Подсказка")
             }
-            else -> btnX.visibility = View.INVISIBLE
+            else -> btnX.view.visibility = View.INVISIBLE
         }
     }
 
