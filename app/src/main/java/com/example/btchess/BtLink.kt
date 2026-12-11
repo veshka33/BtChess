@@ -34,7 +34,7 @@ class BtLink(
     fun host(adapter: BluetoothAdapter) {
         thread {
             try {
-                val srv = adapter.listenUsingRfcomm("BtChess", uuid)
+                val srv = adapter.listenUsingRfcommWithServiceRecord("BtChess", uuid)
                 server = srv
                 val s = srv.accept()
                 srv.close()
