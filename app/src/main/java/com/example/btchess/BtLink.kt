@@ -40,7 +40,7 @@ class BtLink(
                 srv.close()
                 attach(s)
             } catch (e: Exception) {
-                if (!closed) onState("Ошибка: ${e.message}")
+                if (!closed) onState("ERR|" + (e.message ?: ""))
             }
         }
     }
@@ -55,12 +55,7 @@ class BtLink(
                 s.connect()
                 attach(s)
             } catch (e: Exception) {
-                if (!closed) {
-                    onState(
-                        "Не удалось подключиться. На втором телефоне должна быть нажата «Создать игру». (" +
-                            (e.message ?: "ошибка") + ")"
-                    )
-                }
+                if (!closed) onState("ERRC|" + (e.message ?: ""))
             }
         }
     }

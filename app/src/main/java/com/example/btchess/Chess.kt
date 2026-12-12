@@ -273,6 +273,24 @@ class Position {
         return moves
     }
 
+    /** Только взятия (и превращения в ферзя) — для поиска покоя в движке. */
+    fun legalCaptures(): List<Move> {
+        val white = whiteToMove
+        val result = ArrayList<Move>()
+        for (m in pseudoMoves(white)) {
+            val isCapture = board[m.to] != 0 ||
+                (abs(board[m.from]) == 1 && m.to == ep) ||
+                m.promo == 5
+            if (!isCapture) continue
+            val p = copy()
+            p.make(m)
+            if (!p.inCheck(white)) {
+                result.add(m)
+            }
+        }
+        return result
+    }
+
     fun legalMoves(): List<Move> {
         val white = whiteToMove
         val result = ArrayList<Move>()

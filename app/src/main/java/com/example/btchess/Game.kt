@@ -4,7 +4,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Партия: текущая позиция, история ходов, проверка конца игры, PGN. */
+/** Партия: текущая позиция, история ходов, оценки ходов, проверка конца игры, PGN. */
 class Game {
 
     var pos = Position()
@@ -12,10 +12,22 @@ class Game {
     val moves = ArrayList<Move>()
     val sans = ArrayList<String>()
 
+    // оценки ходов (индекс = номер хода); -1 — оценки нет
+    val marks = ArrayList<Int>()
+    val bestSans = ArrayList<String?>()
+    val losses = ArrayList<Double>()
+
+    // полный анализ партии (null, пока не посчитан)
+    var analysis: GameAnalysis? = null
+
     fun play(m: Move) {
         history.add(pos.copy())
         sans.add(pos.san(m))
         moves.add(m)
+        marks.add(-1)
+        bestSans.add(null)
+        losses.add(Double.NaN)
+        analysis = null
         pos.make(m)
     }
 
@@ -24,7 +36,25 @@ class Game {
             pos = history.removeAt(history.size - 1)
             moves.removeAt(moves.size - 1)
             sans.removeAt(sans.size - 1)
+            marks.removeAt(marks.size - 1)
+            bestSans.removeAt(bestSans.size - 1)
+            losses.removeAt(losses.size - 1)
         }
+        analysis = null
+    }
+
+    fun setReview(ply: Int, r: MoveReview) {
+        if (ply < 0 || ply >= moves.size) return
+        marks[ply] = r.cls
+        bestSans[ply] = r.bestSan
+        losses[ply] = r.lossPct
+    }
+
+    fun applyAnalysis(a: GameAnalysis) {
+        for (i in a.reviews.indices) {
+            setReview(i, a.reviews[i])
+        }
+        analysis = a
     }
 
     /** Возвращает (победитель: 1 белые, -1 чёрные, 0 ничья; причина) или null. */

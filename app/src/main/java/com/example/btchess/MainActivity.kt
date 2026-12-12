@@ -30,11 +30,11 @@ import android.text.style.UnderlineSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -48,6 +48,12 @@ import kotlin.random.Random
 class MainActivity : Activity() {
 
     private enum class Mode { MENU, HOST, JOIN, COMPUTER, LOCAL }
+
+    private class ActionBtn(
+        val view: LinearLayout,
+        val icon: ImageView,
+        val label: TextView
+    )
 
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("btchess", Context.MODE_PRIVATE) }
@@ -63,9 +69,15 @@ class MainActivity : Activity() {
     private var resultCode = "*"
     private var thinking = false
     private var gameId = 0
+    private var sessionId = 0
     private var engineLevel = 2
     private var reviewing = false
     private var viewPly = 0
+
+    // 0 — меню, 1 — экран партии, 2 — экран анализа
+    private var screen = 0
+    private var analysisReview = false
+    private var analysisToken = 0
 
     // ---------- Bluetooth ----------
     private var link: BtLink? = null
@@ -91,30 +103,22 @@ class MainActivity : Activity() {
     private lateinit var topClock: TextView
     private lateinit var botName: TextView
     private lateinit var botClock: TextView
+    private lateinit var topCap: LinearLayout
+    private lateinit var botCap: LinearLayout
     private lateinit var movesText: TextView
     private lateinit var movesScroll: HorizontalScrollView
     private lateinit var statusText: TextView
-    private lateinit var topCap: LinearLayout
-    private lateinit var botCap: LinearLayout
     private lateinit var btnOptions: ActionBtn
     private lateinit var btnResign: ActionBtn
     private lateinit var btnHint: ActionBtn
     private lateinit var btnUndo: ActionBtn
 
-    private class ActionBtn(
-        val view: LinearLayout,
-        val icon: ImageView,
-        val label: TextView
-    )
+    // ---------- экран анализа ----------
+    private var analysisProgress: ProgressBar? = null
+    private var analysisLabel: TextView? = null
 
-    private val timeNames = arrayOf("Без часов", "1 мин", "3 мин", "3 + 2", "5 мин", "10 мин", "10 + 5", "15 + 10", "30 мин")
     private val timeBase = intArrayOf(0, 60, 180, 180, 300, 600, 600, 900, 1800)
     private val timeInc = intArrayOf(0, 0, 0, 2, 0, 0, 5, 10, 0)
-
-    private val glyphs = arrayOf(
-        "", "\u265F\uFE0E", "\u265E\uFE0E", "\u265D\uFE0E",
-        "\u265C\uFE0E", "\u265B\uFE0E", "\u265A\uFE0E"
-    )
 
     private val tick = object : Runnable {
         override fun run() {
@@ -134,10 +138,12 @@ class MainActivity : Activity() {
             } else {
                 lastTick = SystemClock.elapsedRealtime()
             }
-            if (inGame) updateClocks()
+            if (inGame && screen == 1) updateClocks()
             handler.postDelayed(this, 100)
         }
     }
+
+    private fun tr(s: String): String = Lang.tr(s)
 
     // =====================================================================
     // Жизненный цикл, разрешения, утилиты
@@ -145,6 +151,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Lang.index = prefs.getInt("lang", Lang.systemDefault())
         showMenu()
     }
 
@@ -157,11 +164,14 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (inGame) {
-            showMenu()
-        } else {
-            @Suppress("DEPRECATION")
-            super.onBackPressed()
+        when {
+            screen == 2 -> leaveAnalysis()
+            screen == 1 && analysisReview -> showAnalysis()
+            inGame -> showMenu()
+            else -> {
+                @Suppress("DEPRECATION")
+                super.onBackPressed()
+            }
         }
     }
 
@@ -196,7 +206,7 @@ class MainActivity : Activity() {
         if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             pendingAction?.invoke()
         } else {
-            toast("Нужно разрешение на Bluetooth")
+            toast(tr("Нужно разрешение на Bluetooth"))
         }
         pendingAction = null
     }
@@ -218,8 +228,10 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun liveOn(): Boolean = prefs.getBoolean("live", false)
+
     // =====================================================================
-    // Главное меню
+    // Общие элементы оформления
     // =====================================================================
 
     private fun rounded(color: Int, radiusDp: Int): GradientDrawable {
@@ -233,15 +245,29 @@ class MainActivity : Activity() {
         return RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), bg, null)
     }
 
-    private fun makeButton(text: String, onClick: () -> Unit): Button {
-        val b = Button(this)
-        b.text = text
-        b.isAllCaps = false
-        b.setTextColor(0xFFFFFFFF.toInt())
-        b.background = ripple(rounded(0xFF3A3A3A.toInt(), 10))
-        b.setOnClickListener { onClick() }
-        return b
+    private fun tv(size: Float, color: Int): TextView {
+        val t = TextView(this)
+        t.textSize = size
+        t.setTextColor(color)
+        return t
     }
+
+    private fun primaryButton(text: String, color: Int, onClick: () -> Unit): TextView {
+        val t = TextView(this)
+        t.text = text
+        t.textSize = 18f
+        t.setTextColor(0xFFFFFFFF.toInt())
+        t.setTypeface(null, Typeface.BOLD)
+        t.gravity = Gravity.CENTER
+        t.background = ripple(rounded(color, 12))
+        t.isClickable = true
+        t.setOnClickListener { onClick() }
+        return t
+    }
+
+    // =====================================================================
+    // Главное меню
+    // =====================================================================
 
     private fun sectionLabel(text: String): TextView {
         val t = TextView(this)
@@ -317,10 +343,26 @@ class MainActivity : Activity() {
         return t
     }
 
+    private fun chipRow(vararg chips: TextView): LinearLayout {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        for (chip in chips) {
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            lp.setMargins(dp(3), dp(3), dp(3), dp(3))
+            row.addView(chip, lp)
+        }
+        return row
+    }
+
     private fun showMenu() {
         inGame = false
         mode = Mode.MENU
+        screen = 0
+        analysisReview = false
+        reviewing = false
         gameId++
+        sessionId++
+        analysisToken++
         thinking = false
         handler.removeCallbacks(tick)
         link?.close()
@@ -342,7 +384,7 @@ class MainActivity : Activity() {
         root.addView(logo, logoParams)
 
         val title = TextView(this)
-        title.text = "Шахматы BT"
+        title.text = tr("Шахматы BT")
         title.textSize = 34f
         title.setTextColor(0xFFFFFFFF.toInt())
         title.setTypeface(null, Typeface.BOLD)
@@ -351,7 +393,7 @@ class MainActivity : Activity() {
         root.addView(title)
 
         val subtitle = TextView(this)
-        subtitle.text = "Играй по Bluetooth — без интернета"
+        subtitle.text = tr("Играй по Bluetooth — без интернета")
         subtitle.textSize = 14f
         subtitle.setTextColor(0xFFA8B8AD.toInt())
         subtitle.gravity = Gravity.CENTER
@@ -359,59 +401,66 @@ class MainActivity : Activity() {
         root.addView(subtitle)
 
         // ---------- Bluetooth ----------
-        root.addView(sectionLabel("ИГРА ПО BLUETOOTH"))
+        root.addView(sectionLabel(tr("ИГРА ПО BLUETOOTH")))
         root.addView(
-            menuCard("\u2654", "Создать игру", "Вы играете белыми", 0xFF4C8C4A.toInt()) { hostGame() }
+            menuCard("\u2654", tr("Создать игру"), tr("Вы играете белыми"), 0xFF4C8C4A.toInt()) { hostGame() }
         )
         root.addView(
-            menuCard("\u265A", "Подключиться", "Выбрать телефон соперника", 0xFF3D6EA8.toInt()) { joinGame() }
+            menuCard("\u265A", tr("Подключиться"), tr("Выбрать телефон соперника"), 0xFF3D6EA8.toInt()) { joinGame() }
         )
 
         val btHint = TextView(this)
-        btHint.text = "Сначала спарьте телефоны в настройках Bluetooth"
+        btHint.text = tr("Сначала спарьте телефоны в настройках Bluetooth")
         btHint.textSize = 12f
         btHint.setTextColor(0xFF7F8C84.toInt())
         btHint.setPadding(dp(4), 0, 0, 0)
         root.addView(btHint)
 
         // ---------- другие режимы ----------
-        root.addView(sectionLabel("ДРУГИЕ РЕЖИМЫ"))
+        root.addView(sectionLabel(tr("ДРУГИЕ РЕЖИМЫ")))
         root.addView(
-            menuCard("\u265E", "Игра с компьютером", "Три уровня сложности", 0xFF7A5AA6.toInt()) { startComputer() }
+            menuCard("\u265E", tr("Игра с компьютером"), tr("Три уровня сложности"), 0xFF7A5AA6.toInt()) { startComputer() }
         )
         root.addView(
-            menuCard("\u2658", "Вдвоём на одном телефоне", "По очереди на одном экране", 0xFFB5702E.toInt()) { startLocal() }
+            menuCard("\u2658", tr("Вдвоём на одном телефоне"), tr("По очереди на одном экране"), 0xFFB5702E.toInt()) { startLocal() }
         )
 
         // ---------- настройки ----------
-        root.addView(sectionLabel("НАСТРОЙКИ"))
+        root.addView(sectionLabel(tr("НАСТРОЙКИ")))
         val theme = prefs.getInt("theme", 0) % BoardView.THEME_NAMES.size
         val soundOn = prefs.getBoolean("sound", true)
+        val live = liveOn()
+        val on = tr("вкл")
+        val off = tr("выкл")
 
-        val chips = LinearLayout(this)
-        chips.orientation = LinearLayout.HORIZONTAL
-
-        val chipThemeView = smallChip("Тема\n" + BoardView.THEME_NAMES[theme]) {
+        val chipTheme = smallChip(tr("Тема") + "\n" + tr(BoardView.THEME_NAMES[theme])) {
             prefs.edit().putInt("theme", (theme + 1) % BoardView.THEME_NAMES.size).apply()
             showMenu()
         }
-        val chipSoundView = smallChip("Звук\n" + (if (soundOn) "вкл" else "выкл")) {
+        val chipSound = smallChip(tr("Звук") + "\n" + (if (soundOn) on else off)) {
             prefs.edit().putBoolean("sound", !soundOn).apply()
             showMenu()
         }
-        val chipBtView = smallChip("Bluetooth\nнастройки") {
+        val chipLang = smallChip(tr("Язык") + "\n" + Lang.NAMES[Lang.index]) { showLanguageDialog() }
+        val chipLive = smallChip(tr("Живой анализ") + "\n" + (if (live) on else off)) {
+            prefs.edit().putBoolean("live", !live).apply()
+            showMenu()
+        }
+        val chipBt = smallChip(tr("Bluetooth") + "\n" + tr("настройки")) {
             startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
         }
+        root.addView(chipRow(chipTheme, chipSound, chipLang))
+        root.addView(chipRow(chipLive, chipBt))
 
-        for (chip in arrayOf(chipThemeView, chipSoundView, chipBtView)) {
-            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            lp.setMargins(dp(3), 0, dp(3), 0)
-            chips.addView(chip, lp)
-        }
-        root.addView(chips)
+        val liveHint = TextView(this)
+        liveHint.text = tr("Живой анализ сразу показывает, хороший или плохой ход вы сделали")
+        liveHint.textSize = 11f
+        liveHint.setTextColor(0xFF7F8C84.toInt())
+        liveHint.setPadding(dp(4), dp(6), 0, 0)
+        root.addView(liveHint)
 
         val credit = TextView(this)
-        credit.text = "Фигуры: Colin M.L. Burnett (CC BY-SA 3.0)"
+        credit.text = tr("Фигуры") + ": Colin M.L. Burnett (CC BY-SA 3.0)"
         credit.textSize = 11f
         credit.setTextColor(0xFF6F7B74.toInt())
         credit.gravity = Gravity.CENTER
@@ -428,10 +477,30 @@ class MainActivity : Activity() {
         setContentView(scroll)
     }
 
-    private fun chooseTime(next: (Int, Int) -> Unit) {
+    private fun showLanguageDialog() {
         AlertDialog.Builder(this)
-            .setTitle("Контроль времени")
-            .setItems(timeNames) { _, i -> next(timeBase[i], timeInc[i]) }
+            .setTitle(tr("Язык"))
+            .setItems(Lang.NAMES) { _, i ->
+                Lang.index = i
+                prefs.edit().putInt("lang", i).apply()
+                showMenu()
+            }
+            .show()
+    }
+
+    private fun timeLabel(i: Int): String {
+        val base = timeBase[i]
+        val inc = timeInc[i]
+        if (base == 0) return tr("Без часов")
+        val minutes = base / 60
+        return if (inc > 0) "$minutes + $inc" else minutes.toString() + " " + tr("мин")
+    }
+
+    private fun chooseTime(next: (Int, Int) -> Unit) {
+        val labels = Array(timeBase.size) { timeLabel(it) }
+        AlertDialog.Builder(this)
+            .setTitle(tr("Контроль времени"))
+            .setItems(labels) { _, i -> next(timeBase[i], timeInc[i]) }
             .show()
     }
 
@@ -439,10 +508,10 @@ class MainActivity : Activity() {
         withPermission {
             val a = adapter()
             if (a == null || !a.isEnabled) {
-                toast("Включите Bluetooth")
+                toast(tr("Включите Bluetooth"))
             } else {
                 chooseTime { base, inc ->
-                    startGame(Mode.HOST, true, base, inc, "Ждём соперника…")
+                    startGame(Mode.HOST, true, base, inc, tr("Ждём соперника…"))
                     link?.host(a)
                 }
             }
@@ -453,17 +522,17 @@ class MainActivity : Activity() {
         withPermission {
             val a = adapter()
             if (a == null || !a.isEnabled) {
-                toast("Включите Bluetooth")
+                toast(tr("Включите Bluetooth"))
             } else {
                 val devices = a.bondedDevices.toList()
                 if (devices.isEmpty()) {
-                    toast("Сначала спарьте телефоны в настройках Bluetooth")
+                    toast(tr("Сначала спарьте телефоны в настройках Bluetooth"))
                 } else {
                     val names = devices.map { (it.name ?: "?") + "\n" + it.address }.toTypedArray()
                     AlertDialog.Builder(this)
-                        .setTitle("Выберите телефон соперника")
+                        .setTitle(tr("Выберите телефон соперника"))
                         .setItems(names) { _, i ->
-                            startGame(Mode.JOIN, false, 0, 0, "Подключаемся…")
+                            startGame(Mode.JOIN, false, 0, 0, tr("Подключаемся…"))
                             link?.connect(a, devices[i])
                         }
                         .show()
@@ -474,13 +543,15 @@ class MainActivity : Activity() {
 
     private fun startComputer() {
         chooseTime { base, inc ->
+            val levels = arrayOf(tr("Лёгкий"), tr("Средний"), tr("Сложный"))
             AlertDialog.Builder(this)
-                .setTitle("Уровень компьютера")
-                .setItems(arrayOf("Лёгкий", "Средний", "Сложный")) { _, lvl ->
+                .setTitle(tr("Уровень компьютера"))
+                .setItems(levels) { _, lvl ->
                     engineLevel = lvl + 1
+                    val colors = arrayOf(tr("Белые"), tr("Чёрные"), tr("Случайно"))
                     AlertDialog.Builder(this)
-                        .setTitle("Ваш цвет")
-                        .setItems(arrayOf("Белые", "Чёрные", "Случайно")) { _, c ->
+                        .setTitle(tr("Ваш цвет"))
+                        .setItems(colors) { _, c ->
                             val white = when (c) {
                                 0 -> true
                                 1 -> false
@@ -502,15 +573,8 @@ class MainActivity : Activity() {
     }
 
     // =====================================================================
-    // Экран партии
+    // Экран партии: построение
     // =====================================================================
-
-    private fun tv(size: Float, color: Int): TextView {
-        val t = TextView(this)
-        t.textSize = size
-        t.setTextColor(color)
-        return t
-    }
 
     private fun infoRow(name: TextView, captured: LinearLayout, clock: TextView): LinearLayout {
         val row = LinearLayout(this)
@@ -600,7 +664,7 @@ class MainActivity : Activity() {
         topClock = styledClock()
         botClock = styledClock()
 
-        statusText = tv(20f, white)
+        statusText = tv(18f, white)
         statusText.setTypeface(null, Typeface.BOLD)
         statusText.gravity = Gravity.CENTER
         statusText.setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -629,14 +693,20 @@ class MainActivity : Activity() {
         strip.addView(next, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         // ---------- нижняя панель ----------
-        btnOptions = makeAction(R.drawable.ic_list, "Параметры") { showOptions() }
-        btnResign = makeAction(R.drawable.ic_flag, "Сдаться") {
-            if (over) requestRematch() else confirmResign()
+        btnOptions = makeAction(R.drawable.ic_list, tr("Параметры")) { showOptions() }
+        btnResign = makeAction(R.drawable.ic_flag, tr("Сдаться")) {
+            if (analysisReview) {
+                showAnalysis()
+            } else if (over) {
+                requestRematch()
+            } else {
+                confirmResign()
+            }
         }
-        btnHint = makeAction(R.drawable.ic_hint, "Подсказка") {
+        btnHint = makeAction(R.drawable.ic_hint, tr("Подсказка")) {
             if (mode == Mode.COMPUTER) showHint() else openChat()
         }
-        btnUndo = makeAction(R.drawable.ic_undo, "Отмена") { requestTakeback() }
+        btnUndo = makeAction(R.drawable.ic_undo, tr("Отмена")) { requestTakeback() }
 
         val bar = LinearLayout(this)
         bar.orientation = LinearLayout.HORIZONTAL
@@ -658,58 +728,6 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
-    private fun showOptions() {
-        val titles = ArrayList<String>()
-        val actions = ArrayList<() -> Unit>()
-
-        if (!over) {
-            titles.add("Предложить ничью")
-            actions.add { offerDraw() }
-        }
-        titles.add("Повернуть доску")
-        actions.add {
-            bottomWhite = !bottomWhite
-            refresh()
-        }
-        if (game.moves.isNotEmpty()) {
-            titles.add("Поделиться партией (PGN)")
-            actions.add { sharePgn() }
-        }
-        if (over) {
-            titles.add("Реванш")
-            actions.add { requestRematch() }
-        }
-        titles.add("Выйти в меню")
-        actions.add { showMenu() }
-
-        AlertDialog.Builder(this)
-            .setTitle("Параметры")
-            .setItems(titles.toTypedArray()) { _, i -> actions[i]() }
-            .show()
-    }
-
-    private fun shownPly(): Int {
-        return if (reviewing) minOf(viewPly, game.moves.size) else game.moves.size
-    }
-
-    private fun positionAt(n: Int): Position {
-        return if (n >= game.moves.size) game.pos else game.history[n]
-    }
-
-    private fun stepReview(delta: Int) {
-        val size = game.moves.size
-        if (size == 0) return
-        val target = shownPly() + delta
-        if (target < 0) return
-        if (target >= size) {
-            reviewing = false
-        } else {
-            reviewing = true
-            viewPly = target
-        }
-        refresh()
-    }
-
     private fun setClocks(baseSec: Int, incSec: Int) {
         timed = baseSec > 0
         baseMs = baseSec * 1000L
@@ -720,7 +738,6 @@ class MainActivity : Activity() {
     }
 
     private fun startGame(m: Mode, white: Boolean, baseSec: Int, incSec: Int, text: String) {
-        reviewing = false
         link?.close()
         link = null
 
@@ -728,6 +745,9 @@ class MainActivity : Activity() {
         iAmWhite = white
         bottomWhite = if (m == Mode.LOCAL) true else white
         inGame = true
+        screen = 1
+        analysisReview = false
+        reviewing = false
         over = false
         thinking = false
         resultCode = "*"
@@ -736,6 +756,8 @@ class MainActivity : Activity() {
         settingsOk = m != Mode.JOIN
         netStatus = text
         gameId++
+        sessionId++
+        analysisToken++
         game = Game()
         setClocks(baseSec, incSec)
 
@@ -754,6 +776,12 @@ class MainActivity : Activity() {
     }
 
     private fun restartGame(swap: Boolean) {
+        if (screen != 1) {
+            screen = 1
+            analysisToken++
+            buildGameUi()
+        }
+        analysisReview = false
         reviewing = false
         if (swap && mode != Mode.LOCAL) {
             iAmWhite = !iAmWhite
@@ -765,6 +793,7 @@ class MainActivity : Activity() {
         resultCode = "*"
         resultMsg = ""
         gameId++
+        sessionId++
         whiteMs = baseMs
         blackMs = baseMs
         lastTick = SystemClock.elapsedRealtime()
@@ -773,15 +802,15 @@ class MainActivity : Activity() {
     }
 
     // =====================================================================
-    // Отображение
+    // Экран партии: отображение
     // =====================================================================
 
     private fun label(white: Boolean): String {
         return when {
-            mode == Mode.LOCAL -> if (white) "Белые" else "Чёрные"
-            white == iAmWhite -> "Вы"
-            mode == Mode.COMPUTER -> "Компьютер"
-            else -> "Соперник"
+            mode == Mode.LOCAL -> if (white) tr("Белые") else tr("Чёрные")
+            white == iAmWhite -> tr("Вы")
+            mode == Mode.COMPUTER -> tr("Компьютер")
+            else -> tr("Соперник")
         }
     }
 
@@ -861,25 +890,69 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun shownPly(): Int {
+        return if (reviewing) minOf(viewPly, game.moves.size) else game.moves.size
+    }
+
+    private fun positionAt(n: Int): Position {
+        return if (n >= game.moves.size) game.pos else game.history[n]
+    }
+
     private fun statusLine(): String {
-        if (over) return resultMsg
         val n = shownPly()
-        if (n != game.moves.size) return "Просмотр: ход " + n + " из " + game.moves.size
+        if (n != game.moves.size) {
+            return tr("Просмотр: ход %d из %d").format(n, game.moves.size)
+        }
+        if (over) return resultMsg
         if ((mode == Mode.HOST || mode == Mode.JOIN) && !(connected && settingsOk)) return netStatus
-        if (thinking) return "Компьютер думает…"
+        if (thinking) return tr("Компьютер думает…")
         val pos = game.pos
         val check = pos.inCheck(pos.whiteToMove)
         val turn = when {
-            mode == Mode.LOCAL -> if (pos.whiteToMove) "Ход белых" else "Ход чёрных"
-            pos.whiteToMove == iAmWhite -> "Ваш ход"
-            else -> "Ход соперника"
+            mode == Mode.LOCAL -> if (pos.whiteToMove) tr("Ход белых") else tr("Ход чёрных")
+            pos.whiteToMove == iAmWhite -> tr("Ваш ход")
+            else -> tr("Ход соперника")
         }
-        return if (check) "Шах! $turn" else turn
+        return if (check) tr("Шах!") + " " + turn else turn
+    }
+
+    /** Оценка хода номер [n] (1 — первый ход) для вывода под доской. */
+    private fun moveComment(n: Int): CharSequence? {
+        val i = n - 1
+        if (i < 0 || i >= game.marks.size) return null
+        val c = game.marks[i]
+        if (c < 0) return null
+        val sb = SpannableStringBuilder()
+        val head = game.sans[i] + " \u2014 " + tr(Cls.NAMES[c])
+        sb.append(head)
+        sb.setSpan(ForegroundColorSpan(Cls.COLORS[c]), 0, head.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val best = game.bestSans[i]
+        if (c >= Cls.INACCURACY && best != null) {
+            sb.append("\n")
+            val start = sb.length
+            sb.append(tr("Лучше был ход") + ": " + best)
+            sb.setSpan(
+                ForegroundColorSpan(0xFFB8B8B8.toInt()),
+                start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        return sb
+    }
+
+    private fun statusCharSeq(): CharSequence {
+        val base = statusLine()
+        val n = shownPly()
+        val note = if (n > 0) moveComment(n) else null
+        if (note == null) return base
+        val sb = SpannableStringBuilder(base)
+        sb.append("\n")
+        sb.append(note)
+        return sb
     }
 
     private fun updateMoveStrip(current: Int) {
         if (game.sans.isEmpty()) {
-            movesText.text = "Ходов пока нет"
+            movesText.text = tr("Ходов пока нет")
             return
         }
         val sb = SpannableStringBuilder()
@@ -896,6 +969,7 @@ class MainActivity : Activity() {
             }
             val start = sb.length
             sb.append(game.sans[i])
+            val mark = if (i < game.marks.size) game.marks[i] else -1
             if (i == current - 1) {
                 currentStart = start
                 sb.setSpan(
@@ -904,6 +978,11 @@ class MainActivity : Activity() {
                 )
                 sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 sb.setSpan(UnderlineSpan(), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            } else if (mark >= Cls.INACCURACY) {
+                sb.setSpan(
+                    ForegroundColorSpan(Cls.COLORS[mark]),
+                    start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
             }
             sb.append("   ")
         }
@@ -918,8 +997,25 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Обновляет значок оценки на доске, статус и полосу ходов. */
+    private fun updateNotes() {
+        if (!inGame || screen != 1) return
+        val n = shownPly()
+        if (n > 0 && n - 1 < game.marks.size && game.marks[n - 1] >= 0) {
+            boardView.badgeSq = game.moves[n - 1].to
+            boardView.badgeClass = game.marks[n - 1]
+        } else {
+            boardView.badgeSq = -1
+            boardView.badgeClass = -1
+        }
+        boardView.invalidate()
+        statusText.text = statusCharSeq()
+        statusText.setTextColor(if (over && n == game.moves.size) 0xFFF6C85F.toInt() else 0xFFFFFFFF.toInt())
+        updateMoveStrip(n)
+    }
+
     private fun refresh() {
-        if (!inGame) return
+        if (!inGame || screen != 1) return
         if (reviewing && viewPly >= game.moves.size) reviewing = false
 
         val n = shownPly()
@@ -941,32 +1037,56 @@ class MainActivity : Activity() {
         fillCaptured(topCap, shown, !bottomWhite)
         fillCaptured(botCap, shown, bottomWhite)
         updateClocks()
-        updateMoveStrip(n)
+        updateNotes()
 
-        statusText.text = statusLine()
-        statusText.setTextColor(if (over) 0xFFF6C85F.toInt() else 0xFFFFFFFF.toInt())
-
-        setAction(
-            btnResign,
-            if (over) R.drawable.ic_rematch else R.drawable.ic_flag,
-            if (over) "Реванш" else "Сдаться"
-        )
-        val canUndo = !over && game.moves.isNotEmpty()
-        btnUndo.view.isEnabled = canUndo
-        btnUndo.view.alpha = if (canUndo) 1f else 0.35f
-        when (mode) {
-            Mode.HOST, Mode.JOIN -> {
-                btnHint.view.visibility = View.VISIBLE
-                setAction(btnHint, R.drawable.ic_chat, "Чат")
+        if (analysisReview) {
+            setAction(btnResign, R.drawable.ic_list, tr("Итоги"))
+            btnHint.view.visibility = View.GONE
+            btnUndo.view.visibility = View.GONE
+        } else {
+            btnUndo.view.visibility = View.VISIBLE
+            setAction(
+                btnResign,
+                if (over) R.drawable.ic_rematch else R.drawable.ic_flag,
+                if (over) tr("Реванш") else tr("Сдаться")
+            )
+            val canUndo = !over && game.moves.isNotEmpty()
+            btnUndo.view.isEnabled = canUndo
+            btnUndo.view.alpha = if (canUndo) 1f else 0.35f
+            when (mode) {
+                Mode.HOST, Mode.JOIN -> {
+                    btnHint.view.visibility = View.VISIBLE
+                    setAction(btnHint, R.drawable.ic_chat, tr("Чат"))
+                }
+                Mode.COMPUTER -> {
+                    btnHint.view.visibility = View.VISIBLE
+                    setAction(btnHint, R.drawable.ic_hint, tr("Подсказка"))
+                }
+                else -> btnHint.view.visibility = View.GONE
             }
-            Mode.COMPUTER -> {
-                btnHint.view.visibility = View.VISIBLE
-                setAction(btnHint, R.drawable.ic_hint, "Подсказка")
-            }
-            else -> btnHint.view.visibility = View.GONE
         }
     }
 
+    private fun stepReview(delta: Int) {
+        val size = game.moves.size
+        if (size == 0) return
+        val target = shownPly() + delta
+        if (target < 0) return
+        if (target >= size) {
+            reviewing = false
+        } else {
+            reviewing = true
+            viewPly = target
+        }
+        refresh()
+        if (delta > 0) {
+            val n = shownPly()
+            if (n > 0) boardView.slide(game.moves[n - 1])
+        }
+    }
+
+    // =====================================================================
+    // Ходы
     // =====================================================================
 
     private fun onCandidates(list: List<Move>) {
@@ -975,9 +1095,9 @@ class MainActivity : Activity() {
             return
         }
         val codes = intArrayOf(5, 4, 3, 2)
-        val names = arrayOf("Ферзь", "Ладья", "Слон", "Конь")
+        val names = arrayOf(tr("Ферзь"), tr("Ладья"), tr("Слон"), tr("Конь"))
         AlertDialog.Builder(this)
-            .setTitle("Превращение пешки")
+            .setTitle(tr("Превращение пешки"))
             .setItems(names) { _, i ->
                 val chosen = list.firstOrNull { it.promo == codes[i] }
                 if (chosen != null) onLocalMove(chosen)
@@ -987,14 +1107,15 @@ class MainActivity : Activity() {
 
     private fun onLocalMove(m: Move) {
         val moverWhite = game.pos.whiteToMove
-        applyMove(m)
+        val dragged = boardView.consumeDragFlag()
+        applyMove(m, !dragged)
         if (mode == Mode.HOST || mode == Mode.JOIN) {
             val rem = if (moverWhite) whiteMs else blackMs
             link?.send("M " + m.from + " " + m.to + " " + m.promo + " " + rem)
         }
     }
 
-    private fun applyMove(m: Move) {
+    private fun applyMove(m: Move, animate: Boolean = true) {
         val pos = game.pos
         val moverWhite = pos.whiteToMove
         val capture = pos.board[m.to] != 0 || (abs(pos.board[m.from]) == 1 && m.to == pos.ep)
@@ -1008,7 +1129,15 @@ class MainActivity : Activity() {
 
         val check = game.pos.inCheck(game.pos.whiteToMove)
         sound(if (check) 2 else if (capture) 1 else 0)
+
+        if (liveOn() && (mode == Mode.LOCAL || moverWhite == iAmWhite)) {
+            launchLive(game.moves.size - 1, m)
+        }
+
         afterMove()
+        if (animate && screen == 1 && !reviewing) {
+            boardView.slide(m)
+        }
     }
 
     private fun afterMove() {
@@ -1021,6 +1150,24 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Живой анализ: оценивает ход в фоне и показывает значок и подсказку. */
+    private fun launchLive(ply: Int, m: Move) {
+        val pre = game.history[ply]
+        val sansCopy = ArrayList<String>(game.sans)
+        val prevLoss = if (ply > 0) game.losses[ply - 1] else 0.0
+        val prev = if (prevLoss.isNaN()) 0.0 else prevLoss
+        val sid = sessionId
+        thread {
+            val r = Analyzer.reviewMove(pre, m, sansCopy, ply, prev)
+            runOnUiThread {
+                if (r != null && sid == sessionId && ply < game.moves.size && game.moves[ply] === m) {
+                    game.setReview(ply, r)
+                    updateNotes()
+                }
+            }
+        }
+    }
+
     private fun maybeEngineMove() {
         if (mode != Mode.COMPUTER || over || thinking || !inGame) return
         if (game.pos.whiteToMove == iAmWhite) return
@@ -1030,7 +1177,7 @@ class MainActivity : Activity() {
         val level = engineLevel
         refresh()
         thread {
-            val depth = if (level >= 3) 3 else if (level == 2) 2 else 1
+            val depth = if (level >= 3) 5 else if (level == 2) 3 else 2
             val noise = if (level >= 3) 0 else if (level == 2) 25 else 90
             val mv = Engine.search(snapshot, depth, noise)
             runOnUiThread {
@@ -1047,11 +1194,11 @@ class MainActivity : Activity() {
         if (game.pos.whiteToMove != iAmWhite) return
         val snapshot = game.pos.copy()
         val id = gameId
-        toast("Думаю…")
+        toast(tr("Думаю…"))
         thread {
-            val mv = Engine.search(snapshot, 2, 0)
+            val mv = Engine.search(snapshot, 4, 0)
             runOnUiThread {
-                if (id == gameId && inGame && mv != null) {
+                if (id == gameId && inGame && screen == 1 && mv != null) {
                     boardView.hint = mv
                     boardView.invalidate()
                 }
@@ -1085,11 +1232,13 @@ class MainActivity : Activity() {
             -1 -> "0-1"
             else -> "1/2-1/2"
         }
+        val r = tr(reason)
         resultMsg = when {
-            winner == 0 -> "$reason. Ничья"
-            mode == Mode.LOCAL -> "$reason. Победили " + (if (winner == 1) "белые" else "чёрные")
-            (winner == 1) == iAmWhite -> "$reason. Вы выиграли!"
-            else -> "$reason. Вы проиграли"
+            winner == 0 -> r + ". " + tr("Ничья")
+            mode == Mode.LOCAL ->
+                r + ". " + tr("Победили") + " " + (if (winner == 1) tr("белые") else tr("чёрные"))
+            (winner == 1) == iAmWhite -> r + ". " + tr("Вы выиграли!")
+            else -> r + ". " + tr("Вы проиграли")
         }
         sound(3)
         refresh()
@@ -1097,13 +1246,15 @@ class MainActivity : Activity() {
     }
 
     private fun showResultDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("Партия окончена")
+        val builder = AlertDialog.Builder(this)
+            .setTitle(tr("Партия окончена"))
             .setMessage(resultMsg)
-            .setPositiveButton("Реванш") { _, _ -> requestRematch() }
-            .setNegativeButton("PGN") { _, _ -> sharePgn() }
-            .setNeutralButton("Закрыть", null)
-            .show()
+            .setPositiveButton(tr("Реванш")) { _, _ -> requestRematch() }
+            .setNeutralButton(tr("Закрыть"), null)
+        if (game.moves.size >= 2) {
+            builder.setNegativeButton(tr("Анализ")) { _, _ -> showAnalysis() }
+        }
+        builder.show()
     }
 
     private fun sharePgn() {
@@ -1111,16 +1262,16 @@ class MainActivity : Activity() {
         val i = Intent(Intent.ACTION_SEND)
         i.type = "text/plain"
         i.putExtra(Intent.EXTRA_TEXT, text)
-        startActivity(Intent.createChooser(i, "Поделиться партией"))
+        startActivity(Intent.createChooser(i, tr("Поделиться партией")))
     }
 
     private fun requestRematch() {
         if (mode == Mode.HOST || mode == Mode.JOIN) {
             if (connected) {
                 link?.send("R_REQ")
-                toast("Запрос на реванш отправлен")
+                toast(tr("Запрос на реванш отправлен"))
             } else {
-                toast("Нет связи с соперником")
+                toast(tr("Нет связи с соперником"))
             }
         } else {
             restartGame(true)
@@ -1128,21 +1279,21 @@ class MainActivity : Activity() {
     }
 
     // =====================================================================
-    // Сдача, ничья, отмена хода, чат
+    // Сдача, ничья, отмена хода, чат, параметры
     // =====================================================================
 
     private fun confirmResign() {
         if (over) return
         AlertDialog.Builder(this)
-            .setTitle("Сдаться?")
-            .setPositiveButton("Да") { _, _ ->
+            .setTitle(tr("Сдаться?"))
+            .setPositiveButton(tr("Да")) { _, _ ->
                 if (mode == Mode.HOST || mode == Mode.JOIN) {
                     link?.send("RES")
                 }
                 val loserWhite = if (mode == Mode.LOCAL) game.pos.whiteToMove else iAmWhite
                 endGame(if (loserWhite) -1 else 1, "Сдача")
             }
-            .setNegativeButton("Нет", null)
+            .setNegativeButton(tr("Нет"), null)
             .show()
     }
 
@@ -1152,7 +1303,7 @@ class MainActivity : Activity() {
             Mode.HOST, Mode.JOIN -> {
                 if (connected) {
                     link?.send("D_OFFER")
-                    toast("Предложение ничьей отправлено")
+                    toast(tr("Предложение ничьей отправлено"))
                 }
             }
             Mode.COMPUTER -> {
@@ -1161,14 +1312,14 @@ class MainActivity : Activity() {
                 if (engineScore < 150 && game.moves.size >= 10) {
                     endGame(0, "Ничья по согласию")
                 } else {
-                    toast("Компьютер отказался от ничьей")
+                    toast(tr("Компьютер отказался от ничьей"))
                 }
             }
             else -> {
                 AlertDialog.Builder(this)
-                    .setTitle("Оба игрока согласны на ничью?")
-                    .setPositiveButton("Да") { _, _ -> endGame(0, "Ничья по согласию") }
-                    .setNegativeButton("Нет", null)
+                    .setTitle(tr("Оба игрока согласны на ничью?"))
+                    .setPositiveButton(tr("Да")) { _, _ -> endGame(0, "Ничья по согласию") }
+                    .setNegativeButton(tr("Нет"), null)
                     .show()
             }
         }
@@ -1182,7 +1333,7 @@ class MainActivity : Activity() {
         if (mode == Mode.HOST || mode == Mode.JOIN) {
             if (connected) {
                 link?.send("U_REQ $target")
-                toast("Запрос на отмену хода отправлен")
+                toast(tr("Запрос на отмену хода отправлен"))
             }
         } else {
             doUndoTo(target)
@@ -1191,7 +1342,9 @@ class MainActivity : Activity() {
 
     private fun doUndoTo(target: Int) {
         gameId++
+        sessionId++
         thinking = false
+        reviewing = false
         game.undoTo(target)
         refresh()
         maybeEngineMove()
@@ -1201,17 +1354,280 @@ class MainActivity : Activity() {
         if (!connected) return
         val et = EditText(this)
         AlertDialog.Builder(this)
-            .setTitle("Сообщение сопернику")
+            .setTitle(tr("Сообщение сопернику"))
             .setView(et)
-            .setPositiveButton("Отправить") { _, _ ->
+            .setPositiveButton(tr("Отправить")) { _, _ ->
                 val text = et.text.toString().replace("\n", " ").trim()
                 if (text.isNotEmpty()) {
                     link?.send("C $text")
-                    toast("Вы: $text")
+                    toast(tr("Вы") + ": " + text)
                 }
             }
-            .setNegativeButton("Отмена", null)
+            .setNegativeButton(tr("Отмена"), null)
             .show()
+    }
+
+    private fun showOptions() {
+        val titles = ArrayList<String>()
+        val actions = ArrayList<() -> Unit>()
+
+        if (!over && !analysisReview) {
+            titles.add(tr("Предложить ничью"))
+            actions.add { offerDraw() }
+        }
+        titles.add(tr("Повернуть доску"))
+        actions.add {
+            bottomWhite = !bottomWhite
+            refresh()
+        }
+        val live = liveOn()
+        titles.add(tr("Живой анализ") + ": " + (if (live) tr("вкл") else tr("выкл")))
+        actions.add {
+            prefs.edit().putBoolean("live", !live).apply()
+            toast(tr("Живой анализ") + ": " + (if (!live) tr("вкл") else tr("выкл")))
+        }
+        if (over && game.moves.size >= 2 && !analysisReview) {
+            titles.add(tr("Анализ партии"))
+            actions.add { showAnalysis() }
+        }
+        if (game.moves.isNotEmpty()) {
+            titles.add(tr("Поделиться партией (PGN)"))
+            actions.add { sharePgn() }
+        }
+        if (over && !analysisReview) {
+            titles.add(tr("Реванш"))
+            actions.add { requestRematch() }
+        }
+        titles.add(tr("Выйти в меню"))
+        actions.add { showMenu() }
+
+        AlertDialog.Builder(this)
+            .setTitle(tr("Параметры"))
+            .setItems(titles.toTypedArray()) { _, i -> actions[i]() }
+            .show()
+    }
+
+    // =====================================================================
+    // Анализ партии
+    // =====================================================================
+
+    private fun analysisHeader(): LinearLayout {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setBackgroundColor(0xFF1B1A18.toInt())
+        row.addView(navButton(R.drawable.ic_chevron_left) { leaveAnalysis() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        val title = tv(18f, 0xFFFFFFFF.toInt())
+        title.text = tr("Анализ партии")
+        title.setTypeface(null, Typeface.BOLD)
+        row.addView(title)
+        return row
+    }
+
+    private fun showAnalysis() {
+        if (game.moves.size < 2) {
+            toast(tr("Слишком мало ходов для анализа"))
+            return
+        }
+        screen = 2
+        analysisReview = false
+        reviewing = false
+
+        val existing = game.analysis
+        if (existing != null) {
+            buildAnalysisResults(existing)
+            return
+        }
+        buildAnalysisProgress()
+
+        analysisToken++
+        val token = analysisToken
+        val g = game
+        thread {
+            val res = Analyzer.analyzeGame(
+                g,
+                { i, n ->
+                    runOnUiThread {
+                        if (token == analysisToken && screen == 2) updateAnalysisProgress(i, n)
+                    }
+                },
+                { token != analysisToken }
+            )
+            runOnUiThread {
+                if (res != null && token == analysisToken && screen == 2 && g === game) {
+                    g.applyAnalysis(res)
+                    buildAnalysisResults(res)
+                }
+            }
+        }
+    }
+
+    private fun buildAnalysisProgress() {
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.setBackgroundColor(0xFF262421.toInt())
+        root.addView(analysisHeader())
+
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.gravity = Gravity.CENTER
+        col.setPadding(dp(24), dp(24), dp(24), dp(24))
+
+        val label = tv(18f, 0xFFFFFFFF.toInt())
+        label.text = tr("Анализируем партию…")
+        label.gravity = Gravity.CENTER
+        label.setPadding(0, 0, 0, dp(16))
+        analysisLabel = label
+        col.addView(label)
+
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        bar.max = game.moves.size
+        bar.progress = 0
+        analysisProgress = bar
+        col.addView(
+            bar,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        root.addView(col, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        setContentView(root)
+    }
+
+    private fun updateAnalysisProgress(done: Int, total: Int) {
+        analysisProgress?.progress = done
+        analysisLabel?.text = tr("Анализ ходов: %d из %d").format(done, total)
+    }
+
+    private fun badgeView(c: Int, sizeDp: Int): TextView {
+        val t = TextView(this)
+        t.text = Cls.SYMBOLS[c]
+        t.textSize = 11f
+        t.setTextColor(0xFFFFFFFF.toInt())
+        t.setTypeface(null, Typeface.BOLD)
+        t.gravity = Gravity.CENTER
+        val bg = GradientDrawable()
+        bg.shape = GradientDrawable.OVAL
+        bg.setColor(Cls.COLORS[c])
+        t.background = bg
+        t.layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        return t
+    }
+
+    private fun accuracyBox(name: String, value: Double, light: Boolean): LinearLayout {
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.gravity = Gravity.CENTER_HORIZONTAL
+
+        val nameView = tv(14f, 0xFFFFFFFF.toInt())
+        nameView.text = name
+        nameView.setTypeface(null, Typeface.BOLD)
+        nameView.gravity = Gravity.CENTER
+        col.addView(nameView)
+
+        val box = tv(24f, if (light) 0xFF262421.toInt() else 0xFFFFFFFF.toInt())
+        box.text = String.format(Locale.US, "%.1f", value)
+        box.setTypeface(null, Typeface.BOLD)
+        box.gravity = Gravity.CENTER
+        box.setPadding(dp(18), dp(8), dp(18), dp(8))
+        box.background = rounded(if (light) 0xFFFFFFFF.toInt() else 0xFF45423E.toInt(), 8)
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.setMargins(0, dp(6), 0, 0)
+        col.addView(box, lp)
+        return col
+    }
+
+    private fun classRow(c: Int, whiteCount: Int, blackCount: Int): LinearLayout {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(0, dp(7), 0, dp(7))
+
+        val name = tv(15f, 0xFFFFFFFF.toInt())
+        name.text = tr(Cls.NAMES[c])
+        name.setTypeface(null, Typeface.BOLD)
+        row.addView(name, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        fun countView(n: Int): TextView {
+            val t = tv(17f, if (n > 0) Cls.COLORS[c] else 0xFF8A8885.toInt())
+            t.text = n.toString()
+            t.setTypeface(null, Typeface.BOLD)
+            t.gravity = Gravity.CENTER
+            t.layoutParams = LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT)
+            return t
+        }
+
+        row.addView(countView(whiteCount))
+        row.addView(badgeView(c, 26))
+        row.addView(countView(blackCount))
+        return row
+    }
+
+    private fun buildAnalysisResults(a: GameAnalysis) {
+        val content = LinearLayout(this)
+        content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dp(16), dp(12), dp(16), dp(20))
+
+        val accTitle = tv(14f, 0xFFB0B0B0.toInt())
+        accTitle.text = tr("Точность")
+        content.addView(accTitle)
+
+        val accRow = LinearLayout(this)
+        accRow.orientation = LinearLayout.HORIZONTAL
+        accRow.setPadding(0, dp(8), 0, 0)
+        accRow.addView(
+            accuracyBox(label(true), a.accuracyWhite, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        accRow.addView(
+            accuracyBox(label(false), a.accuracyBlack, false),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        content.addView(accRow)
+
+        val graph = EvalGraphView(this)
+        graph.evals = a.evalsWhite
+        graph.onPick = { idx -> startReview(idx) }
+        val graphParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(110))
+        graphParams.setMargins(0, dp(16), 0, dp(12))
+        content.addView(graph, graphParams)
+
+        for (c in 0 until Cls.COUNT) {
+            content.addView(classRow(c, a.counts[0][c], a.counts[1][c]))
+        }
+
+        val start = primaryButton(tr("Начать разбор"), 0xFF81B64C.toInt()) { startReview(0) }
+        val startParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56))
+        startParams.setMargins(0, dp(18), 0, 0)
+        content.addView(start, startParams)
+
+        val scroll = ScrollView(this)
+        scroll.addView(content)
+
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.setBackgroundColor(0xFF262421.toInt())
+        root.addView(analysisHeader())
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        setContentView(root)
+    }
+
+    /** Переход к разбору партии: листаем ходы с оценками и подсказками. */
+    private fun startReview(ply: Int) {
+        screen = 1
+        analysisReview = true
+        reviewing = true
+        viewPly = ply.coerceIn(0, game.moves.size)
+        buildGameUi()
+        refresh()
+    }
+
+    private fun leaveAnalysis() {
+        analysisToken++
+        screen = 1
+        analysisReview = false
+        reviewing = false
+        buildGameUi()
+        refresh()
     }
 
     // =====================================================================
@@ -1220,18 +1636,25 @@ class MainActivity : Activity() {
 
     private fun handleState(state: String) {
         if (!inGame) return
-        when (state) {
-            "connected" -> {
+        when {
+            state == "connected" -> {
                 connected = true
-                netStatus = "Подключено"
+                netStatus = tr("Подключено")
                 if (mode == Mode.HOST) {
                     link?.send("S " + (baseMs / 1000) + " " + (incMs / 1000))
                 }
                 lastTick = SystemClock.elapsedRealtime()
             }
-            "disconnected" -> {
+            state == "disconnected" -> {
                 connected = false
-                netStatus = "Связь потеряна"
+                netStatus = tr("Связь потеряна")
+            }
+            state.startsWith("ERRC|") -> {
+                netStatus = tr("Не удалось подключиться. На втором телефоне должна быть нажата «Создать игру».") +
+                    " (" + state.removePrefix("ERRC|") + ")"
+            }
+            state.startsWith("ERR|") -> {
+                netStatus = tr("Ошибка соединения") + ": " + state.removePrefix("ERR|")
             }
             else -> netStatus = state
         }
@@ -1267,7 +1690,7 @@ class MainActivity : Activity() {
                     applyMove(mv)
                     if (rem != null && timed) {
                         if (moverWhite) whiteMs = rem else blackMs = rem
-                        updateClocks()
+                        if (screen == 1) updateClocks()
                     }
                 }
             }
@@ -1283,12 +1706,12 @@ class MainActivity : Activity() {
             "D_OFFER" -> {
                 if (over) return
                 AlertDialog.Builder(this)
-                    .setTitle("Соперник предлагает ничью")
-                    .setPositiveButton("Принять") { _, _ ->
+                    .setTitle(tr("Соперник предлагает ничью"))
+                    .setPositiveButton(tr("Принять")) { _, _ ->
                         link?.send("D_ACC")
                         endGame(0, "Ничья по согласию")
                     }
-                    .setNegativeButton("Отклонить") { _, _ -> link?.send("D_DEC") }
+                    .setNegativeButton(tr("Отклонить")) { _, _ -> link?.send("D_DEC") }
                     .show()
             }
 
@@ -1296,18 +1719,18 @@ class MainActivity : Activity() {
                 if (!over) endGame(0, "Ничья по согласию")
             }
 
-            "D_DEC" -> toast("Соперник отклонил ничью")
+            "D_DEC" -> toast(tr("Соперник отклонил ничью"))
 
             "U_REQ" -> {
                 if (over) return
                 val target = parts.getOrNull(1)?.toIntOrNull() ?: return
                 AlertDialog.Builder(this)
-                    .setTitle("Соперник просит отменить ход")
-                    .setPositiveButton("Разрешить") { _, _ ->
+                    .setTitle(tr("Соперник просит отменить ход"))
+                    .setPositiveButton(tr("Разрешить")) { _, _ ->
                         link?.send("U_ACC $target")
                         doUndoTo(target)
                     }
-                    .setNegativeButton("Отказать") { _, _ -> link?.send("U_DEC") }
+                    .setNegativeButton(tr("Отказать")) { _, _ -> link?.send("U_DEC") }
                     .show()
             }
 
@@ -1316,26 +1739,26 @@ class MainActivity : Activity() {
                 doUndoTo(target)
             }
 
-            "U_DEC" -> toast("Соперник отказал в отмене хода")
+            "U_DEC" -> toast(tr("Соперник отказал в отмене хода"))
 
             "R_REQ" -> {
                 AlertDialog.Builder(this)
-                    .setTitle("Соперник предлагает реванш")
-                    .setPositiveButton("Играть") { _, _ ->
+                    .setTitle(tr("Соперник предлагает реванш"))
+                    .setPositiveButton(tr("Играть")) { _, _ ->
                         link?.send("R_ACC")
                         restartGame(true)
                     }
-                    .setNegativeButton("Нет") { _, _ -> link?.send("R_DEC") }
+                    .setNegativeButton(tr("Нет")) { _, _ -> link?.send("R_DEC") }
                     .show()
             }
 
             "R_ACC" -> restartGame(true)
 
-            "R_DEC" -> toast("Соперник отказался от реванша")
+            "R_DEC" -> toast(tr("Соперник отказался от реванша"))
 
             "C" -> {
                 val text = line.removePrefix("C ")
-                toast("Соперник: $text")
+                toast(tr("Соперник") + ": " + text)
             }
         }
     }
